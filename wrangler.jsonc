@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "go-lv-labs-com",
+  "main": "src/index.js",
+  "compatibility_date": "2026-05-23",
+  "kv_namespaces": [
+    {
+      "binding": "LINKS",
+      "id": "replace-with-your-kv-namespace-id",
+      "preview_id": "replace-with-your-preview-kv-namespace-id"
+    }
+  ]
+}
