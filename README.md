@@ -7,9 +7,12 @@ Cloudflare Worker for personal short links on `go.lv-labs.com`.
 - `GET /<slug>` redirects to the stored long URL
 - `POST /api/links` creates a short link
 - `GET /api/links` lists saved links
+- `POST /api/circuitjs` creates short links only for approved CircuitJS share URLs
 - `GET /api/health` returns a simple health response
 
 The API routes are protected with a bearer token stored as the `ADMIN_TOKEN` Worker secret.
+
+`POST /api/circuitjs` is intentionally narrower and does not use the admin token from the browser. It accepts only allowed origins and only valid CircuitJS share URLs.
 
 ## Project structure
 
@@ -84,11 +87,24 @@ curl https://go.lv-labs.com/api/links \
   -H "authorization: Bearer YOUR_ADMIN_TOKEN"
 ```
 
+Create a CircuitJS share link from the browser-facing endpoint:
+
+```sh
+curl -X POST https://go.lv-labs.com/api/circuitjs \
+  -H "origin: https://circuit.lv-labs.com" \
+  -H "content-type: application/x-www-form-urlencoded" \
+  --data-urlencode "url=https://circuit.lv-labs.com/circuitjs.html?ctz=EXAMPLE"
+```
+
+## Optional environment variables
+
+- `CIRCUITJS_ALLOWED_ORIGINS` comma-separated list of browser origins allowed to call `/api/circuitjs`
+- `CIRCUITJS_ALLOWED_HOSTS` comma-separated list of share URL hosts accepted by `/api/circuitjs`
+- `CIRCUITJS_ALLOWED_PATHS` comma-separated list of share URL paths accepted by `/api/circuitjs`
+- `CIRCUITJS_LINK_NOTE` note attached to stored CircuitJS links
+
+Defaults are set for `https://circuit.lv-labs.com` and the paths `/`, `/index.html`, and `/circuitjs.html`.
+
 ## CircuitJS integration idea
 
-Once this Worker is deployed, `circuitjs` can call `POST /api/links` with the long share URL and then use the returned `shortUrl`.
-
-For browser-side use, avoid embedding the admin token in public frontend code. A better next step is either:
-
-- a second, narrower endpoint with stricter validation for CircuitJS only
-- or a small authenticated admin UI that creates the short links for you
+`circuitjs` should call `POST /api/circuitjs` from the browser and use the plain-text short URL returned by that endpoint.

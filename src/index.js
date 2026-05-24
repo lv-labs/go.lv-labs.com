@@ -2,6 +2,13 @@ const RESERVED_SLUGS = new Set(["", "api", "favicon.ico"]);
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
 };
+const TEXT_HEADERS = {
+  "content-type": "text/plain; charset=utf-8",
+};
+const DEFAULT_CIRCUITJS_ALLOWED_ORIGINS = ["https://circuit.lv-labs.com"];
+const DEFAULT_CIRCUITJS_ALLOWED_HOSTS = ["circuit.lv-labs.com"];
+const DEFAULT_CIRCUITJS_ALLOWED_PATHS = ["/", "/index.html", "/circuitjs.html"];
+const DEFAULT_CIRCUITJS_NOTE = "CircuitJS share";
 
 export default {
   async fetch(request, env) {
@@ -9,6 +16,13 @@ export default {
     const path = trimSlashes(url.pathname);
 
     if (request.method === "OPTIONS") {
+      if (path === "api/circuitjs") {
+        return new Response(null, {
+          status: 204,
+          headers: circuitJsCorsHeaders(request, env),
+        });
+      }
+
       return new Response(null, {
         status: 204,
         headers: corsHeaders(request),
@@ -29,6 +43,14 @@ export default {
       }
 
       return methodNotAllowed(request, ["GET", "POST", "OPTIONS"]);
+    }
+
+    if (path === "api/circuitjs") {
+      if (request.method === "POST") {
+        return handleCreateCircuitJsLink(request, env);
+      }
+
+      return methodNotAllowed(request, ["POST", "OPTIONS"]);
     }
 
     if (path.startsWith("api/")) {
@@ -82,47 +104,16 @@ async function handleCreateLink(request, env) {
     return json({ error: "A valid http(s) url is required" }, 400, request);
   }
 
-  const requestedSlug =
-    typeof payload.slug === "string" ? normalizeSlug(payload.slug) : "";
-  const slug = requestedSlug || generateSlug(6);
-
-  if (!isSafeSlug(slug)) {
-    return json({ error: "Slug contains unsupported characters" }, 400, request);
-  }
-
-  if (RESERVED_SLUGS.has(slug)) {
-    return json({ error: "Slug is reserved" }, 400, request);
-  }
-
-  const existing = await env.LINKS.get(slug);
-  if (existing) {
-    return json({ error: "Slug already exists", slug }, 409, request);
-  }
-
-  const record = {
-    slug,
+  const result = await createShortLink(env, new URL(request.url), {
     url: rawUrl,
-    createdAt: new Date().toISOString(),
-    permanent: payload.permanent !== false,
-    note: typeof payload.note === "string" ? payload.note.trim() : "",
-  };
-
-  await env.LINKS.put(slug, JSON.stringify(record), {
-    metadata: {
-      createdAt: record.createdAt,
-    },
+    slug: payload.slug,
+    permanent: payload.permanent,
+    note: payload.note,
   });
-
-  return json(
-    {
-      ok: true,
-      slug,
-      shortUrl: `${new URL(request.url).origin}/${slug}`,
-      link: record,
-    },
-    201,
-    request,
-  );
+  if (result.error) {
+    return json(result.error.body, result.error.status, request);
+  }
+  return json(result.response, 201, request);
 }
 
 async function handleListLinks(request, env) {
@@ -153,6 +144,165 @@ async function handleListLinks(request, env) {
   );
 }
 
+async function handleCreateCircuitJsLink(request, env) {
+  const origin = request.headers.get("origin") ?? "";
+  if (!isAllowedOrigin(origin, env)) {
+    return json(
+      { error: "Origin is not allowed" },
+      403,
+      request,
+      circuitJsCorsHeaders(request, env),
+    );
+  }
+
+  const payload = await parseCreatePayload(request);
+  if (payload.error) {
+    return json(
+      { error: payload.error },
+      400,
+      request,
+      circuitJsCorsHeaders(request, env),
+    );
+  }
+
+  const shareUrl = typeof payload.value.url === "string" ? payload.value.url.trim() : "";
+  const validationError = validateCircuitJsShareUrl(shareUrl, env);
+  if (validationError) {
+    return json(
+      { error: validationError },
+      400,
+      request,
+      circuitJsCorsHeaders(request, env),
+    );
+  }
+
+  const result = await createShortLink(env, new URL(request.url), {
+    url: shareUrl,
+    note:
+      typeof env.CIRCUITJS_LINK_NOTE === "string" && env.CIRCUITJS_LINK_NOTE.trim()
+        ? env.CIRCUITJS_LINK_NOTE.trim()
+        : DEFAULT_CIRCUITJS_NOTE,
+  });
+  if (result.error) {
+    return json(result.error.body, result.error.status, request, circuitJsCorsHeaders(request, env));
+  }
+
+  return new Response(result.response.shortUrl, {
+    status: 201,
+    headers: {
+      ...TEXT_HEADERS,
+      ...circuitJsCorsHeaders(request, env),
+    },
+  });
+}
+
+async function createShortLink(env, requestUrl, input) {
+  const requestedSlug =
+    typeof input.slug === "string" ? normalizeSlug(input.slug) : "";
+  const slugResult = await resolveSlug(env, requestedSlug);
+  if (slugResult.error) {
+    return { error: slugResult.error };
+  }
+
+  const record = {
+    slug: slugResult.slug,
+    url: input.url,
+    createdAt: new Date().toISOString(),
+    permanent: input.permanent !== false,
+    note: typeof input.note === "string" ? input.note.trim() : "",
+  };
+
+  await env.LINKS.put(slugResult.slug, JSON.stringify(record), {
+    metadata: {
+      createdAt: record.createdAt,
+    },
+  });
+
+  return {
+    response: {
+      ok: true,
+      slug: slugResult.slug,
+      shortUrl: `${requestUrl.origin}/${slugResult.slug}`,
+      link: record,
+    },
+  };
+}
+
+async function resolveSlug(env, requestedSlug) {
+  if (requestedSlug) {
+    if (!isSafeSlug(requestedSlug)) {
+      return {
+        error: {
+          status: 400,
+          body: { error: "Slug contains unsupported characters" },
+        },
+      };
+    }
+
+    if (RESERVED_SLUGS.has(requestedSlug)) {
+      return {
+        error: {
+          status: 400,
+          body: { error: "Slug is reserved" },
+        },
+      };
+    }
+
+    const existing = await env.LINKS.get(requestedSlug);
+    if (existing) {
+      return {
+        error: {
+          status: 409,
+          body: { error: "Slug already exists", slug: requestedSlug },
+        },
+      };
+    }
+
+    return { slug: requestedSlug };
+  }
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const generatedSlug = generateSlug(6);
+    const existing = await env.LINKS.get(generatedSlug);
+    if (!existing) {
+      return { slug: generatedSlug };
+    }
+  }
+
+  return {
+    error: {
+      status: 503,
+      body: { error: "Could not allocate a unique slug" },
+    },
+  };
+}
+
+async function parseCreatePayload(request) {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      return { value: await request.json() };
+    } catch {
+      return { error: "Expected JSON body" };
+    }
+  }
+
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    try {
+      const formData = await request.formData();
+      return {
+        value: {
+          url: formData.get("url"),
+        },
+      };
+    } catch {
+      return { error: "Expected form-encoded body" };
+    }
+  }
+
+  return { error: "Unsupported content type" };
+}
+
 function isAuthorized(request, env) {
   const configuredToken =
     typeof env.ADMIN_TOKEN === "string" ? env.ADMIN_TOKEN.trim() : "";
@@ -168,12 +318,13 @@ function isAuthorized(request, env) {
   return authHeader.slice("Bearer ".length) === configuredToken;
 }
 
-function json(body, status, request) {
+function json(body, status, request, extraHeaders = {}) {
   return new Response(JSON.stringify(body, null, 2), {
     status,
     headers: {
       ...JSON_HEADERS,
       ...corsHeaders(request),
+      ...extraHeaders,
     },
   });
 }
@@ -186,6 +337,21 @@ function corsHeaders(request) {
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "authorization, content-type",
   };
+}
+
+function circuitJsCorsHeaders(request, env) {
+  const origin = request.headers.get("origin") ?? "";
+  const headers = {
+    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    vary: "Origin",
+  };
+
+  if (isAllowedOrigin(origin, env)) {
+    headers["access-control-allow-origin"] = origin;
+  }
+
+  return headers;
 }
 
 function methodNotAllowed(request, allow) {
@@ -227,4 +393,62 @@ function isValidHttpUrl(value) {
   } catch {
     return false;
   }
+}
+
+function validateCircuitJsShareUrl(value, env) {
+  if (!isValidHttpUrl(value)) {
+    return "A valid http(s) url is required";
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(value);
+  } catch {
+    return "A valid http(s) url is required";
+  }
+
+  if (parsedUrl.protocol !== "https:") {
+    return "CircuitJS share url must use https";
+  }
+
+  if (!parseCsvEnv(env.CIRCUITJS_ALLOWED_HOSTS, DEFAULT_CIRCUITJS_ALLOWED_HOSTS).includes(parsedUrl.host)) {
+    return "CircuitJS share host is not allowed";
+  }
+
+  if (
+    !parseCsvEnv(env.CIRCUITJS_ALLOWED_PATHS, DEFAULT_CIRCUITJS_ALLOWED_PATHS)
+      .map(normalizePath)
+      .includes(normalizePath(parsedUrl.pathname))
+  ) {
+    return "CircuitJS share path is not allowed";
+  }
+
+  if (!parsedUrl.searchParams.get("ctz")) {
+    return "CircuitJS share url is missing the ctz payload";
+  }
+
+  return "";
+}
+
+function isAllowedOrigin(origin, env) {
+  if (!origin) {
+    return false;
+  }
+
+  return parseCsvEnv(env.CIRCUITJS_ALLOWED_ORIGINS, DEFAULT_CIRCUITJS_ALLOWED_ORIGINS).includes(origin);
+}
+
+function parseCsvEnv(value, fallback) {
+  if (typeof value !== "string" || value.trim() === "") {
+    return fallback;
+  }
+
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function normalizePath(pathname) {
+  return pathname === "" ? "/" : pathname;
 }
