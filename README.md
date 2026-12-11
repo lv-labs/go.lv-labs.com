@@ -8,9 +8,10 @@ Cloudflare Worker for personal short links on `go.lv-labs.com`.
 - `POST /api/links` creates a short link
 - `GET /api/links` lists saved links
 - `POST /api/circuitjs` creates short links only for approved CircuitJS share URLs
+- `POST /api/wires` creates short links for Wires snapshot URLs
 - `GET /api/health` returns a simple health response
 
-The API routes are protected with a bearer token stored as the `ADMIN_TOKEN` Worker secret.
+The `/api/links` routes are protected with a bearer token stored as the `ADMIN_TOKEN` Worker secret.
 
 `POST /api/circuitjs` is intentionally narrower and does not use the admin token from the browser. It accepts only allowed origins and only valid CircuitJS share URLs.
 
@@ -108,3 +109,37 @@ Defaults are set for `https://circuit.lv-labs.com` and the paths `/`, `/index.ht
 ## CircuitJS integration idea
 
 `circuitjs` should call `POST /api/circuitjs` from the browser and use the plain-text short URL returned by that endpoint.
+
+## Wires integration
+
+`POST https://go.lv-labs.com/api/wires` accepts requests from
+`https://wires.lv-labs.com`, with a JSON or form-encoded `url` field. It returns
+HTTP 201 with the short URL as plain text. No admin token is needed.
+
+The target must use HTTPS on `wires.lv-labs.com`, an editor path (`/`,
+`/index.html`, `/editor`, `/editor/`, or `/editor.html`), and a nonempty
+`#circuit=v1.<base64url>` snapshot fragment. The fragment is stored intact and
+preserved by the redirect. Validation checks the URL format, not the compressed
+circuit contents. Origin checks restrict browser callers; they are not authentication.
+
+Deploy this Worker with `npm ci` followed by `npm run deploy`. It reuses the
+existing `LINKS` KV namespace and `go.lv-labs.com` hostname; no additional DNS,
+KV namespace, or Worker secret is required.
+
+Then update Wires' Save to link action to pass its generated snapshot URL to
+this endpoint and display the response:
+
+```js
+const longUrl = await circuitLink(editor.document);
+const response = await fetch("https://go.lv-labs.com/api/wires", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ url: longUrl }),
+});
+if (!response.ok) throw new Error("Could not shorten circuit link");
+setShareLink(await response.text());
+```
+
+Send the **entire URL in the request body**, including its `#circuit=…` fragment.
+Fragments on the fetch endpoint itself are never sent to the server.
+Localhost and preview origins are not enabled by this endpoint.

@@ -15,6 +15,10 @@ export default {
     const url = new URL(request.url);
     const path = trimSlashes(url.pathname);
 
+    if (path === "api/wires") {
+      return handleWiresRequest(request, env);
+    }
+
     if (request.method === "OPTIONS") {
       if (path === "api/circuitjs") {
         return new Response(null, {
@@ -194,6 +198,57 @@ async function handleCreateCircuitJsLink(request, env) {
       ...circuitJsCorsHeaders(request, env),
     },
   });
+}
+
+async function handleWiresRequest(request, env) {
+  const origin = request.headers.get("origin") ?? "";
+  const allowed = origin === "https://wires.lv-labs.com";
+  const headers = {
+    ...TEXT_HEADERS,
+    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    vary: "Origin",
+    ...(allowed ? { "access-control-allow-origin": origin } : {}),
+  };
+  const error = (message, status) => new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { ...headers, ...JSON_HEADERS },
+  });
+
+  if (!allowed) return error("Origin is not allowed", 403);
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
+  if (request.method !== "POST") {
+    return new Response(null, { status: 405, headers: { ...headers, allow: "POST, OPTIONS" } });
+  }
+
+  const payload = await parseCreatePayload(request);
+  if (payload.error) return error(payload.error, 400);
+  const shareUrl = typeof payload.value?.url === "string" ? payload.value.url.trim() : "";
+  let target;
+  try {
+    target = new URL(shareUrl);
+  } catch {
+    return error("A valid Wires share url is required", 400);
+  }
+  if (target.origin !== "https://wires.lv-labs.com" || target.username || target.password) {
+    return error("Wires share url must use https://wires.lv-labs.com", 400);
+  }
+  if (!["/", "/index.html", "/editor", "/editor/", "/editor.html"].includes(target.pathname)) {
+    return error("Wires share path is not allowed", 400);
+  }
+  if (!/^#circuit=v1\.[A-Za-z0-9_-]+$/.test(target.hash)) {
+    return error("Wires share url must contain a v1 circuit snapshot", 400);
+  }
+  if (target.hash.length - "#circuit=v1.".length > 2_000_000) {
+    return error("Circuit link is too large", 400);
+  }
+
+  const result = await createShortLink(env, new URL(request.url), {
+    url: shareUrl,
+    note: "Wires share",
+  });
+  if (result.error) return error(result.error.body.error, result.error.status);
+  return new Response(result.response.shortUrl, { status: 201, headers });
 }
 
 async function createShortLink(env, requestUrl, input) {
